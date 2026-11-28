@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
 from library import Library
-from ma import MAClient, MAError
+from ma import MAClient, MAError, MAUnavailable, is_timeout
 from plan import Plan
 from styles import StylesClient, StylesUnavailable, style_similarity
 
@@ -192,6 +192,13 @@ class _Sonic:
                     self.sound_ok = False  # sound index off, or an older MA: Traits for the rest
                 else:
                     self._src.notes.append(f"Finding songs that sound alike failed: {err.details}")
+            except MAUnavailable as err:
+                if not is_timeout(err):
+                    raise
+                res = None
+                self.sound_ok = False
+                _LOGGER.warning("Sound-neighbour search timed out (%s); falling back", err)
+                self._src.notes.append("Finding songs that sound alike timed out; using fallback.")
             if isinstance(res, dict) and res.get("analyzed"):
                 return self.resolve(res.get("items") or []), "sound"
         if not self.traits_ok:
@@ -204,6 +211,13 @@ class _Sonic:
             self.traits_ok = False
             self._src.notes.append("Finding similar songs is unavailable in Music Assistant."
                                    if err.unsupported else f"Finding similar songs failed: {err.details}")
+            return [], ""
+        except MAUnavailable as err:
+            if not is_timeout(err):
+                raise
+            self.traits_ok = False
+            _LOGGER.warning("Similar-track search timed out (%s); continuing without it", err)
+            self._src.notes.append("Finding similar songs timed out in Music Assistant.")
             return [], ""
         if isinstance(res, dict) and res.get("analyzed"):
             found = self.resolve(res.get("items") or [])
@@ -260,6 +274,12 @@ async def gather(
         except MAError as err:
             src.notes.append("Sound search is unavailable in Music Assistant."
                              if err.unsupported else f"Sound search failed: {err.details}")
+            break
+        except MAUnavailable as err:
+            if not is_timeout(err):
+                raise
+            _LOGGER.warning("Vibe sound search timed out (%s); falling back to energy/similar", err)
+            src.notes.append("Sound search timed out in Music Assistant.")
             break
         if not (res or {}).get("analyzed"):
             src.notes.append(f"Sound search returned nothing ({(res or {}).get('reason') or 'no reason'}).")

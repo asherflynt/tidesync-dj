@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from library import COVERAGE_DOMAINS, Library
-from ma import MAClient, MAError, MAUnavailable
+from ma import MAClient, MAError, MAUnavailable, is_timeout
 from plan import SET_LENGTH, ClaudePlanner, Plan, apply_bias, heuristic_plan, seed_plan
 from retrieval import gather
 from sequencer import RADIO, Track, Weights, energy_curve, sequence
@@ -228,20 +228,23 @@ class DJEngine:
                     self._sync_status = {"state": "listing"}
                     await self._lib.sync_listing(self._ma)
                     last_listing = time.monotonic()
-                if time.monotonic() - last_index >= ANALYSIS_SYNC_EVERY:
-                    self._sync_status = {"state": "sound index"}
-                    rebuild = self._index_behind() and time.monotonic() - self._last_rebuild >= REBUILD_MIN_GAP
-                    await self._lib.sync_analysed(self._ma, rebuild=rebuild)
-                    if rebuild:
-                        self._last_rebuild = time.monotonic()
-                    self._ma_index = await self._read_ma_index()
-                    last_index = time.monotonic()
+                # Read MA's coverage and sync tempo/key features before the heavy sound-index
+                # steps so the ready count, coverage, styles and scan keep-alive always update
+                # even when MA's sound index rebuild or full-library text search is slow.
                 self._sync_status = {"state": "analysis"}
                 await self._read_coverage()
                 features = await self._lib.sync_features(self._ma, expected=self._expected_analysed())
                 more = bool(features.get("more"))
                 more = await self._sync_styles() or more
                 await self._keep_scan_running(self._pending(), read=False)
+                if time.monotonic() - last_index >= ANALYSIS_SYNC_EVERY:
+                    self._sync_status = {**self._sync_status, "state": "sound index"}
+                    rebuild = self._index_behind() and time.monotonic() - self._last_rebuild >= REBUILD_MIN_GAP
+                    if rebuild:
+                        self._last_rebuild = time.monotonic()
+                    await self._lib.sync_analysed(self._ma, rebuild=rebuild)
+                    self._ma_index = await self._read_ma_index()
+                    last_index = time.monotonic()
                 self._sync_status = {**self._sync_status, "state": "idle", "features": features,
                                      "at": datetime.now().isoformat(timespec="seconds")}
             except (MAUnavailable, MAError) as err:
@@ -276,7 +279,13 @@ class DJEngine:
 
     async def _read_ma_index(self) -> dict[str, Any] | None:
         """Sizes of MA's two sound indexes (sonic_similarity/status, any user may read it)."""
-        status = await self._ma.try_cmd("sonic_similarity/status")
+        try:
+            status = await self._ma.try_cmd("sonic_similarity/status")
+        except MAUnavailable as err:
+            if not is_timeout(err):
+                raise
+            _LOGGER.warning("Sound index status timed out (%s); keeping previous count", err)
+            return self._ma_index
         if not isinstance(status, dict):
             return None
         clap = status.get("clap_index_size")

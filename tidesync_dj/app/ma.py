@@ -85,6 +85,17 @@ class MAUnavailable(RuntimeError):
     """No usable connection to Music Assistant."""
 
 
+class MATimeout(MAUnavailable):
+    """Music Assistant did not answer a command within its timeout."""
+
+
+def is_timeout(err: BaseException) -> bool:
+    """True when an MA error represents a command timeout rather than a disconnect."""
+    return isinstance(err, MATimeout) or (
+        isinstance(err, MAUnavailable) and "timed out" in str(err).lower()
+    )
+
+
 class MAClient:
     """One authenticated WebSocket session to Music Assistant."""
 
@@ -246,7 +257,7 @@ class MAClient:
             err.command = command
             raise MAError(command, err.code, err.details) from None
         except asyncio.TimeoutError:
-            raise MAUnavailable(f"{command} timed out after {timeout:.0f}s") from None
+            raise MATimeout(f"{command} timed out after {timeout:.0f}s") from None
         except websockets.ConnectionClosed as err:
             raise MAUnavailable(f"Connection closed during {command}") from err
         finally:
@@ -264,6 +275,8 @@ class MAClient:
         await self.ensure_connected()
         try:
             return await self._send(command, clean, timeout)
+        except MATimeout:
+            raise
         except MAUnavailable:
             await self.ensure_connected()
             return await self._send(command, clean, timeout)

@@ -2,7 +2,7 @@
 import pytest
 
 from library import Library
-from ma import MAError
+from ma import MAError, MATimeout, MAUnavailable
 from plan import Plan
 from retrieval import SAME_RECORDING, gather, rank_score
 
@@ -225,3 +225,41 @@ async def test_no_energy_top_up_when_the_sound_index_has_everything(full):
     _, src = await gather(ma, lib, Plan(queries=["anything"]))
     assert src.energy == 0 and not any("matched by sound" in n for n in src.notes)
     assert src.rediscover == 0  # a typed vibe gets no random rediscoveries either
+
+
+async def test_retrieval_degrades_gracefully_on_sound_timeouts(full):
+    lib, ma = full
+    real_cmd = ma.cmd
+
+    async def timeout_text(command, timeout=60, **args):
+        if command == "sonic_similarity/text_search":
+            ma.calls.append((command, args))
+            raise MATimeout("sonic_similarity/text_search timed out after 120s")
+        return await real_cmd(command, timeout=timeout, **args)
+
+    ma.cmd = timeout_text
+    scores, src = await gather(ma, lib, Plan(vibe="warm jazz", queries=["warm jazz", "soft"]), targets=[5.0])
+    assert scores and src.fallback > 0
+    assert len(ma.args_of("sonic_similarity/text_search")) == 1  # stopped after first timeout
+    assert any("timed out" in n for n in src.notes)
+
+    ma.calls.clear()
+
+    async def timeout_clap(command, timeout=60, **args):
+        if command == "sonic_similarity/similar_clap":
+            ma.calls.append((command, args))
+            raise MATimeout("sonic_similarity/similar_clap timed out after 60s")
+        return await real_cmd(command, timeout=timeout, **args)
+
+    ma.cmd = timeout_clap
+    scores, src = await gather(ma, lib, Plan(), seed_ids=[50], recent_ids=[20])
+    assert len(ma.args_of("sonic_similarity/similar_clap")) == 1  # fell back to Traits for remaining anchors
+    assert len(ma.args_of("sonic_similarity/similar")) == 2
+    assert src.traits > 0 and scores[51] > 0.5
+
+    async def disconnected(command, timeout=60, **args):
+        raise MAUnavailable("Connection to Music Assistant lost")
+
+    ma.cmd = disconnected
+    with pytest.raises(MAUnavailable, match="Connection to Music Assistant lost"):
+        await gather(ma, lib, Plan(queries=["warm jazz"]))

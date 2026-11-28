@@ -6,7 +6,7 @@ import pytest
 import engine as engine_module
 from engine import AHEAD_TARGET, OPENING, DJEngine, track_view
 from library import Library
-from ma import MAError
+from ma import MAError, MATimeout, MAUnavailable
 from plan import ClaudePlanner, heuristic_plan
 from user_memory import UserStore
 
@@ -798,3 +798,138 @@ async def test_style_tagger_sync_and_reasons(rig):
     engine._styles.down = True
     assert await engine._sync_styles() is False
     assert engine._styles_status == {"configured": True, "error": "unreachable"}
+
+
+async def test_sync_loop_updates_counts_when_rebuild_times_out(tmp_path, monkeypatch, caplog):
+    ma = FakeMA(n=50, analysed_count=0)
+    lib = Library(tmp_path / "lib.db")
+    await lib.sync_listing(ma)
+    assert lib.stats()["analysed"] == 0
+    engine = _make_engine(tmp_path, ma, lib)
+    # Sound index lags MA's coverage -> rebuild=True will be requested
+    engine._ma_index = {"similar_index_size": 5, "sound_index_size": 5, "text_search": True}
+
+    order = []
+    real_cmd = ma.cmd
+
+    async def cmd(command, timeout=60, **args):
+        order.append(command)
+        if command == "audio_analysis/coverage":
+            return {"analyzed": 50, "pending": 0}
+        if command == "music/tracks/get":
+            tid = int(args["item_id"])
+            if tid <= 30:
+                return {"audio_metadata": {"bpm": 120.0, "musical_key": "A minor"}}
+            return {"audio_metadata": None}
+        if command == "sonic_similarity/rebuild_index":
+            raise MATimeout("sonic_similarity/rebuild_index timed out after 600s")
+        if command == "sonic_similarity/text_search":
+            high = "high" in args["query"]
+            items = [{"provider": "fs--1", "item_id": f"f{i}", "distance": (i / 20) if high else (1 - i / 20)}
+                     for i in range(1, 6)]
+            return {"analyzed": True, "items": items}
+        if command == "sonic_similarity/status":
+            return {"index_size": 50, "clap_index_size": 5, "text_search_enabled": True}
+        return await real_cmd(command, timeout=timeout, **args)
+
+    ma.cmd = cmd
+
+    class Stop(Exception):
+        pass
+
+    async def sleep(_seconds):
+        raise Stop
+
+    monkeypatch.setattr("engine.asyncio.sleep", sleep)
+    monkeypatch.setattr("library.PROBE_COUNT", 0)
+    monkeypatch.setattr("library.SWEEP_BUDGET", 50)
+    with caplog.at_level("WARNING", logger="tidesync.library"), pytest.raises(Stop):
+        await engine._sync_loop()
+
+    assert engine._sync_status["state"] == "idle"
+    assert engine._last_rebuild > float("-inf")
+    assert lib.stats()["measured"] == 30 and lib.stats()["analysed"] == 30
+    assert lib.stats()["in_sound_index"] == 5
+    # Tracks 1..5 got CLAP-derived energy despite rebuild timing out; 6..30 got tempo energy
+    assert lib.rows([1, 6])[1]["energy_source"] == "derived"
+    assert lib.rows([1, 6])[6]["energy_source"] == "tempo"
+    # Coverage & feature sync ran before the heavy sound-index rebuild
+    assert order.index("audio_analysis/coverage") < order.index("sonic_similarity/rebuild_index")
+    assert order.index("music/tracks/get") < order.index("sonic_similarity/rebuild_index")
+    assert any("still running in Music Assistant" in r.getMessage() for r in caplog.records)
+    lib.close()
+
+
+async def test_sync_loop_updates_ready_count_when_text_search_times_out(tmp_path, monkeypatch):
+    ma = FakeMA(n=50, analysed_count=0)
+    lib = Library(tmp_path / "lib.db")
+    await lib.sync_listing(ma)
+    engine = _make_engine(tmp_path, ma, lib)
+    engine._ma_index = {"similar_index_size": 5, "sound_index_size": 5, "text_search": True}
+
+    real_cmd = ma.cmd
+
+    async def cmd(command, timeout=60, **args):
+        if command == "audio_analysis/coverage":
+            return {"analyzed": 50, "pending": 0}
+        if command == "music/tracks/get":
+            tid = int(args["item_id"])
+            if tid <= 35:
+                return {"audio_metadata": {"bpm": 115.0, "musical_key": "C major"}}
+            return {"audio_metadata": None}
+        if command == "sonic_similarity/rebuild_index":
+            raise MATimeout("sonic_similarity/rebuild_index timed out after 600s")
+        if command == "sonic_similarity/text_search":
+            raise MATimeout("sonic_similarity/text_search timed out after 300s")
+        if command == "sonic_similarity/status":
+            raise MATimeout("sonic_similarity/status timed out after 60s")
+        return await real_cmd(command, timeout=timeout, **args)
+
+    ma.cmd = cmd
+
+    class Stop(Exception):
+        pass
+
+    async def sleep(_seconds):
+        raise Stop
+
+    monkeypatch.setattr("engine.asyncio.sleep", sleep)
+    monkeypatch.setattr("library.PROBE_COUNT", 0)
+    monkeypatch.setattr("library.SWEEP_BUDGET", 50)
+    with pytest.raises(Stop):
+        await engine._sync_loop()
+
+    assert engine._sync_status["state"] == "idle"
+    stats = lib.stats()
+    assert stats["measured"] == 35 and stats["analysed"] == 35
+    assert stats["in_sound_index"] == 0  # text_search timed out -> sound energy skipped
+    assert lib.rows([1])[1]["energy_source"] == "tempo"
+    assert engine._ma_index == {"similar_index_size": 5, "sound_index_size": 5, "text_search": True}
+    lib.close()
+
+
+async def test_sync_loop_still_fails_on_real_disconnect(tmp_path, monkeypatch, caplog):
+    ma = FakeMA(n=5, analysed_count=0)
+    lib = Library(tmp_path / "lib.db")
+    await lib.sync_listing(ma)
+    engine = _make_engine(tmp_path, ma, lib)
+
+    async def cmd(command, timeout=60, **args):
+        raise MAUnavailable("Connection to Music Assistant lost")
+
+    ma.cmd = cmd
+
+    class Stop(Exception):
+        pass
+
+    async def sleep(_seconds):
+        raise Stop
+
+    monkeypatch.setattr("engine.asyncio.sleep", sleep)
+    with caplog.at_level("WARNING", logger="tidesync.engine"), pytest.raises(Stop):
+        await engine._sync_loop()
+
+    assert engine._sync_status["state"] == "error"
+    assert "Connection to Music Assistant lost" in engine._sync_status["error"]
+    assert any("Library sync failed" in r.getMessage() for r in caplog.records)
+    lib.close()

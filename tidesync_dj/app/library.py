@@ -55,12 +55,14 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from ma import MAClient, MAError
+from ma import MAClient, MAError, MAUnavailable, is_timeout
 from sequencer import Track, camelot
 
 _LOGGER = logging.getLogger("tidesync.library")
 
 PAGE = 500
+REBUILD_TIMEOUT = 600  # rebuilding a 300k+ CLAP index can take several minutes
+TEXT_SEARCH_TIMEOUT = 300
 # Phrases scored against every indexed track to place it on an energy scale.
 ENERGY_HIGH = "high energy, loud, intense, driving, fast"
 ENERGY_LOW = "calm, quiet, soft, gentle, slow"
@@ -854,13 +856,37 @@ class Library:
         """
         # Refresh MA's in-memory USearch/CLAP indexes from SQLite first so newly
         # analysed tracks are visible even when MA's background task queue is busy.
+        # Non-fatal: MA also rebuilds these indexes periodically on its own, and a
+        # real disconnect will still fail the subsequent commands.
         if rebuild:
-            await ma.try_cmd("sonic_similarity/rebuild_index", timeout=120)
+            try:
+                await ma.try_cmd("sonic_similarity/rebuild_index", timeout=REBUILD_TIMEOUT)
+            except MAUnavailable as err:
+                if is_timeout(err):
+                    _LOGGER.warning(
+                        "Sound index rebuild still running in Music Assistant after %ds; "
+                        "continuing with the current index",
+                        REBUILD_TIMEOUT,
+                    )
+                else:
+                    _LOGGER.warning(
+                        "Sound index rebuild did not finish (%s); continuing with the current index",
+                        err,
+                    )
         try:
-            high = await ma.cmd("sonic_similarity/text_search", query=ENERGY_HIGH, limit=1_000_000, timeout=300)
-            low = await ma.cmd("sonic_similarity/text_search", query=ENERGY_LOW, limit=1_000_000, timeout=300)
+            high = await ma.cmd(
+                "sonic_similarity/text_search", query=ENERGY_HIGH, limit=1_000_000, timeout=TEXT_SEARCH_TIMEOUT
+            )
+            low = await ma.cmd(
+                "sonic_similarity/text_search", query=ENERGY_LOW, limit=1_000_000, timeout=TEXT_SEARCH_TIMEOUT
+            )
         except MAError as err:
             _LOGGER.warning("Sonic text search unavailable (%s); energy not derived", err.details)
+            return {"analysed": 0, "unresolved": 0}
+        except MAUnavailable as err:
+            if not is_timeout(err):
+                raise
+            _LOGGER.warning("Sonic text search timed out (%s); energy not derived this round", err)
             return {"analysed": 0, "unresolved": 0}
         if not (high or {}).get("analyzed") or not (low or {}).get("analyzed"):
             return {"analysed": 0, "unresolved": 0}
@@ -1152,6 +1178,6 @@ class Library:
 
     async def sync_all(self, ma: MAClient) -> dict[str, Any]:
         listing = await self.sync_listing(ma)
-        analysed = await self.sync_analysed(ma)
         features = await self.sync_features(ma)
+        analysed = await self.sync_analysed(ma)
         return {**listing, **analysed, "features_filled": features["filled"], **self.stats()}

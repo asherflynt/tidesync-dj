@@ -2,7 +2,7 @@
 import pytest
 
 from library import Library
-from ma import MAError
+from ma import MAClient, MAError, MATimeout, MAUnavailable
 
 
 def _track(i, **extra):
@@ -107,6 +107,108 @@ async def test_ma_energy_level_wins_over_derived(lib):
 async def test_sync_analysed_without_text_search_is_a_no_op(lib):
     lib.upsert_tracks([_track(1)])
     assert await lib.sync_analysed(FakeMA([], text_search=False)) == {"analysed": 0, "unresolved": 0}
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        MATimeout("sonic_similarity/rebuild_index timed out after 600s"),
+        MAUnavailable("sonic_similarity/rebuild_index timed out after 120s"),
+    ],
+)
+async def test_sync_analysed_continues_when_rebuild_times_out(lib, caplog, err):
+    lib.upsert_tracks([_track(i) for i in range(1, 5)])
+    ma = FakeMA([])
+    real_cmd = ma.cmd
+
+    async def cmd(command, timeout=60, **args):
+        if command == "sonic_similarity/rebuild_index":
+            ma.calls.append(command)
+            raise err
+        return await real_cmd(command, timeout=timeout, **args)
+
+    ma.cmd = cmd
+    with caplog.at_level("WARNING", logger="tidesync.library"):
+        result = await lib.sync_analysed(ma, rebuild=True)
+    assert result == {"analysed": 3, "unresolved": 1}
+    assert "sonic_similarity/rebuild_index" in ma.calls
+    assert "sonic_similarity/text_search" in ma.calls
+    assert any("still running in Music Assistant" in r.getMessage() for r in caplog.records)
+    rows = lib.rows([1, 2, 3, 4])
+    assert (rows[1]["energy"], rows[2]["energy"], rows[3]["energy"]) == (1.0, 5.5, 10.0)
+    assert lib.stats()["analysed"] == 3 and lib.stats()["in_sound_index"] == 3
+
+
+async def test_sync_analysed_degrades_gracefully_when_text_search_times_out(lib, caplog):
+    lib.upsert_tracks([_track(1, audio_metadata={"bpm": 120.0}), _track(2)])
+    ma = FakeMA([])
+    real_cmd = ma.cmd
+
+    async def cmd(command, timeout=60, **args):
+        if command == "sonic_similarity/text_search":
+            ma.calls.append(command)
+            raise MATimeout("sonic_similarity/text_search timed out after 300s")
+        return await real_cmd(command, timeout=timeout, **args)
+
+    ma.cmd = cmd
+    with caplog.at_level("WARNING", logger="tidesync.library"):
+        result = await lib.sync_analysed(ma, rebuild=True)
+    assert result == {"analysed": 0, "unresolved": 0}
+    assert any("timed out" in r.getMessage() and "energy not derived" in r.getMessage() for r in caplog.records)
+    # Measured track stays ready with its tempo energy; unmeasured track was not touched
+    rows = lib.rows([1, 2])
+    assert rows[1]["analysed"] == 1 and rows[1]["energy_source"] == "tempo"
+    assert rows[2]["analysed"] == 0 and rows[2]["energy"] is None
+
+
+async def test_sync_analysed_propagates_real_disconnect(lib):
+    lib.upsert_tracks([_track(1)])
+    ma = FakeMA([])
+
+    async def cmd(command, timeout=60, **args):
+        ma.calls.append(command)
+        raise MAUnavailable("Connection to Music Assistant lost")
+
+    ma.cmd = cmd
+    with pytest.raises(MAUnavailable, match="Connection to Music Assistant lost"):
+        await lib.sync_analysed(ma, rebuild=True)
+    assert ma.calls == ["sonic_similarity/rebuild_index", "sonic_similarity/text_search"]
+
+
+async def test_ma_client_does_not_retry_timeout():
+    import asyncio
+    import json
+
+    sent = []
+
+    class SilentWS:
+        async def recv(self):
+            return json.dumps({"server_version": "2.10.12"})
+
+        async def send(self, payload):
+            sent.append(json.loads(payload))
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(60)
+            raise StopAsyncIteration
+
+        async def close(self):
+            pass
+
+    async def connect(url, **kw):
+        return SilentWS()
+
+    client = MAClient("ws://example/ws", connect=connect)
+    try:
+        with pytest.raises(MATimeout, match="timed out") as exc:
+            await client.cmd("sonic_similarity/rebuild_index", timeout=0.05)
+        assert isinstance(exc.value, MAUnavailable)
+        assert [m["command"] for m in sent] == ["sonic_similarity/rebuild_index"]
+    finally:
+        await client.close()
 
 
 async def test_sync_features_fills_bpm_once(lib):

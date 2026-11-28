@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.4.1
+
+### Fixed
+
+- **Library sync no longer fails when Music Assistant's sound index rebuild is slow.**
+  On large libraries (hundreds of thousands of analysed tracks), rebuilding Music
+  Assistant's sound index can take several minutes. A timeout on the rebuild or
+  sound-index search no longer aborts the sync or retries the slow command a
+  second time: TideSync now updates the ready-song count and tempo/key features
+  first, waits longer for the rebuild, and continues with the current index if it
+  is still running. Slow sound searches while picking songs also fall back
+  gracefully instead of failing the pick.
+
 ## 2.4.0
 
 Mixes that stay in their genre, with help from an optional genre model.
