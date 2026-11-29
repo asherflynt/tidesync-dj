@@ -38,12 +38,14 @@ many songs a vibe can match by sound.
 On a phone there are three tabs:
 
 - **Now Playing**: **Start the music** and the speaker it plays in; the current
-  song with Like, Previous, Play/Pause, Skip and Block; one-tap vibes (Focus,
-  Workout, Dinner, Wind down, Party, Sleep) or your own words; **Calmer** and
-  **Hotter**; **Try something different**; and who is listening.
-- **Up Next**: what is queued, with search at the top. Tap a search result to
-  play it next; its menu (the dots) adds it to the end or starts a new mix from
-  it. Drag the handle to reorder, or remove a song.
+  song with Like, Previous, Play/Pause, Skip, Block and **Mix from this song**;
+  a search bar to find a song to play or mix from (on phones); one-tap vibes
+  (Focus, Workout, Dinner, Wind down, Party, Sleep) or your own words;
+  **Calmer** and **Hotter**; **Try something different**; and who is listening.
+- **Up Next**: what is queued, with search at the top. Tap any search result for
+  options (**Start a mix from this song**, **Play next** / **Play now**, or
+  **Add to the end of Up Next**). Tap a queued song to play it now, start a mix
+  from it, or remove it; drag the handle to reorder, or tap × to remove.
 - **Settings**: the speaker, session stats, **Why these songs**, and Advanced
   (save the session as a playlist, what the DJ knows about each listener, and
   how vibes are read).
@@ -137,7 +139,9 @@ or remove one. Names are just labels.
 
 `GET /status`, `GET /dj/status`, `GET /queue`, `GET /search?q=`, `GET /players`,
 `GET /history`, `GET /users`, `POST /vibe`, `POST /start_radio`,
-`POST /start_radio_seed`, `POST /stop`, `POST /playpause`, `POST /skip`,
-`POST /previous`, `POST /nudge`, `POST /energy`, `POST /like`, `POST /block`,
-`POST /block/undo`, `POST /volume`, `POST /players/select`, `POST /save_playlist`,
-`POST /queue/play_next`, `POST /queue/remove`, `POST /queue/move`.
+`POST /start_radio_seed`, `POST /start_radio_current`, `POST /stop`,
+`POST /playpause`, `POST /skip`, `POST /previous`, `POST /nudge`,
+`POST /energy`, `POST /like`, `POST /block`, `POST /block/undo`,
+`POST /volume`, `POST /players/select`, `POST /save_playlist`,
+`POST /queue/play_next`, `POST /queue/play_now`, `POST /queue/remove`,
+`POST /queue/move`.

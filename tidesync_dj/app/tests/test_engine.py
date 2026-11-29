@@ -108,7 +108,10 @@ class FakeMA:
         if command == "player_queues/play_index":
             index = args["index"]
             if isinstance(index, str):  # MA also accepts a queue_item_id
-                index = next(i for i, it in enumerate(self.queue) if it["queue_item_id"] == index)
+                found = next((i for i, it in enumerate(self.queue) if it["queue_item_id"] == index), None)
+                if found is None:
+                    raise MAError(command, 999, f"Unknown queue item {index}")
+                index = found
             self.index, self.state = int(index), "playing"
             return None
         if command in ("player_queues/play", "player_queues/resume"):
@@ -344,8 +347,9 @@ async def test_status_and_queue_views_have_dashboard_fields(rig):
     engine, ma, _ = rig
     await engine.start_radio()
     status = await engine.status()
-    for key in ("now_playing", "player_state", "items_remaining", "people", "stats", "library", "model"):
+    for key in ("now_playing", "current_uri", "player_state", "items_remaining", "people", "stats", "library", "model"):
         assert key in status
+    assert status["current_uri"] == ma.queue[0]["media_item"]["uri"]
     assert status["items_remaining"] == OPENING - 1 and status["library"]["analysed"] == 80
     library = status["library"]
     assert library["in_sound_index"] == 80 and library["ma_coverage"]["state"] == "unknown"
@@ -933,3 +937,96 @@ async def test_sync_loop_still_fails_on_real_disconnect(tmp_path, monkeypatch, c
     assert "Connection to Music Assistant lost" in engine._sync_status["error"]
     assert any("Library sync failed" in r.getMessage() for r in caplog.records)
     lib.close()
+
+
+async def test_start_radio_from_current_keeps_playing_and_seeds_upcoming(rig):
+    engine, ma, lib = rig
+    await engine.start_radio()
+    await engine.set_vibe("calm evening")
+    await engine.nudge_energy("up")
+    engine.stats["tracks_played"] = 3
+    before_added = engine.stats["added"]
+    playing_uri = ma.queue[0]["media_item"]["uri"]
+    playing_id = lib.id_for_uri(playing_uri)
+    ma.calls.clear()
+
+    result = await engine.start_radio_from_current()
+    assert result["ok"], result
+    assert ma.queue[0]["media_item"]["uri"] == playing_uri and ma.state == "playing"
+    play_media_calls = [a for c, a in ma.calls if c == "player_queues/play_media"]
+    assert len(play_media_calls) == 1 and play_media_calls[0]["option"] == "replace_next"
+    upcoming = [lib.id_for_uri(u) for u in ma.upcoming_uris()]
+    assert len(upcoming) == AHEAD_TARGET and playing_id not in upcoming
+    assert sum(abs(i - playing_id) for i in upcoming) / len(upcoming) < 25
+
+    status = await engine.status()
+    assert status["current_uri"] == playing_uri
+    assert status["mix"] == result["track"] and status["mix"] is not None
+    assert status["vibe"] is None and status["energy_bias"] == 0
+    # Session stats are preserved (not reset)
+    assert engine.stats["tracks_played"] == 3
+    assert engine.stats["added"] == before_added + AHEAD_TARGET
+
+
+async def test_start_radio_from_current_errors_on_missing_or_unmirrored_track(rig):
+    engine, ma, _ = rig
+    assert not (await engine.start_radio_from_current())["ok"]
+
+    engine.player_id = "p1"
+    ma.queue = [{"queue_item_id": "qx", "media_item": {"uri": "library://track/99999", "name": "Ghost"}}]
+    ma.index, ma.state = 0, "playing"
+    result = await engine.start_radio_from_current()
+    assert not result["ok"]
+    assert "library mirror" in result["error"]
+
+
+async def test_start_radio_from_current_busy_guard(rig):
+    engine, ma, _ = rig
+    await engine.start_radio()
+    async with engine._refill_lock:
+        result = await engine.start_radio_from_current()
+    assert not result["ok"] and result.get("busy") is True
+
+
+async def test_queue_edits_and_play_now_handle_ma_errors(rig):
+    import httpx
+
+    import main
+
+    engine, ma, _ = rig
+    await engine.start_radio()
+    target = ma.queue[2]
+    assert await engine.play_queue_item(target["queue_item_id"]) is True
+    assert ma.index == 2
+    assert (await engine.status())["current_uri"] == target["media_item"]["uri"]
+
+    # Patch MA to reject queue edit commands (like a track that already finished playing)
+    real_cmd = ma.cmd
+
+    async def failing_cmd(command, timeout=60, **args):
+        if command in ("player_queues/delete_item", "player_queues/move_item",
+                       "player_queues/play_media", "player_queues/play_index"):
+            raise MAError(command, 999, "The data provided is invalid")
+        return await real_cmd(command, timeout=timeout, **args)
+
+    ma.cmd = failing_cmd
+    assert await engine.remove_queue_item("stale-id") is False
+    assert await engine.move_queue_item(ma.queue[3]["queue_item_id"], 2) is False
+    assert await engine.enqueue_uri("library://track/1", "next") is False
+    assert await engine.play_queue_item("stale-id") is False
+
+    main.app.state.engine = engine
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://dj") as client:
+        r_del = await client.post("/queue/remove", json={"item_id": "stale-id"})
+        assert r_del.status_code == 502 and r_del.json()["ok"] is False and r_del.json()["error"]
+        r_play = await client.post("/queue/play_now", json={"item_id": "stale-id"})
+        assert r_play.status_code == 502 and r_play.json()["ok"] is False and r_play.json()["error"]
+        r_move = await client.post("/queue/move", json={"item_id": ma.queue[3]["queue_item_id"], "to_index": 2})
+        assert r_move.status_code == 502 and r_move.json()["ok"] is False and r_move.json()["error"]
+        r_enq = await client.post("/queue/play_next", json={"uri": "library://track/1", "option": "next"})
+        assert r_enq.status_code == 502 and r_enq.json()["ok"] is False and r_enq.json()["error"]
+
+        # Restore working MA and verify POST /start_radio_current works over HTTP
+        ma.cmd = real_cmd
+        r_cur = await client.post("/start_radio_current")
+        assert r_cur.status_code == 200 and r_cur.json()["ok"] is True

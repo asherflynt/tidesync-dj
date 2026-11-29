@@ -235,6 +235,40 @@ class Run:
         assert "Listener Profile" in [p["name"] for p in self.h.get("users")["people"]]
         self.h.post("users/rename", {"slug": "dad", "name": "Dad"})
 
+    def mix_from_current(self) -> None:
+        self.tab("np")
+        playing = self.h.get("status")["now_playing"]
+        assert playing, "expected a playing track"
+        self.tap("#mixCurrentBtn")
+        self.wait("document.getElementById('vibePill').textContent.startsWith('mix: ')")
+        self.page.wait_for_timeout(200)
+        st = self.h.get("status")
+        assert st["now_playing"] == playing, (playing, st["now_playing"])
+        assert st["mix"] == playing and st["vibe"] is None, st
+
+    def np_search_mix(self) -> None:
+        self.tab("np")
+        if not self.phone:
+            assert self.page.locator("#npSearchBox").is_hidden(), "Now Playing search should be hidden on wide screens"
+            return
+        field = self.page.locator("#npSearchInput")
+        field.scroll_into_view_if_needed()
+        field.fill("velvet")
+        self.wait("document.querySelectorAll('#npSearchResults .rowmain').length > 0")
+        self.audit("np-search")
+        title = self.page.locator("#npSearchResults .rowmain .t").first.inner_text()
+        self.tap("#npSearchResults .rowmain")
+        self.wait("document.getElementById('sheet').classList.contains('show')")
+        self.page.wait_for_timeout(200)
+        self.audit("np-search-menu")
+        self.tap('#sheet .sheet-menu .btn:has-text("Start a mix from this song")')
+        self.wait("!document.getElementById('sheet').classList.contains('show')")
+        self.wait("document.getElementById('npSearchInput').value === '' && "
+                  "document.getElementById('npSearchCard').hidden")
+        self.wait(f"document.getElementById('nowPlaying').textContent.includes({json.dumps(title)})")
+        st = self.h.get("status")
+        assert st["mix"] and title in st["mix"], (title, st["mix"])
+
     def search_play_next(self) -> None:
         self.tab("queue")
         field = self.page.locator("#searchInput")
@@ -245,16 +279,35 @@ class Run:
         row = self.page.locator("#searchResults .rowmain").first
         title = row.locator(".t").inner_text()
         self.tap("#searchResults .rowmain")
+        self.wait("document.getElementById('sheet').classList.contains('show')")
+        self.page.wait_for_timeout(200)
+        self.audit("search-menu")
+        labels = self.page.locator("#sheet .sheet-menu .btn").all_inner_texts()
+        assert labels == ["Start a mix from this song", "Play next", "Add to the end of Up Next"], labels
+        self.tap('#sheet .sheet-menu .btn:has-text("Play next")')
+        self.wait("!document.getElementById('sheet').classList.contains('show')")
         self.wait("document.getElementById('toast').classList.contains('show')")
         self.page.wait_for_timeout(400)
         queue = self.h.get("queue")["items"]
         assert queue[1]["name"] == title, (title, [q["name"] for q in queue[:3]])
-        self.tap("#searchResults .rowbtn.more")
-        self.wait("document.getElementById('sheet').classList.contains('show')")
-        self.audit("search-menu")
-        self.tap("#sheetCancel")
-        self.wait("!document.getElementById('sheet').classList.contains('show')")
         self.page.locator("#searchInput").fill("")
+        self.tab("np")
+
+    def queue_row_menu(self) -> None:
+        self.tab("queue")
+        self.wait("document.querySelectorAll('#queueList .rowmain').length > 0")
+        title = self.page.locator("#queueList .rowmain .t").first.inner_text()
+        self.tap("#queueList .rowmain")
+        self.wait("document.getElementById('sheet').classList.contains('show')")
+        self.page.wait_for_timeout(200)
+        self.audit("queue-menu")
+        assert title in self.page.locator("#sheetTitle").inner_text()
+        labels = self.page.locator("#sheet .sheet-menu .btn").all_inner_texts()
+        assert labels == ["Play now", "Start a mix from this song", "Remove from Up Next"], labels
+        self.tap('#sheet .sheet-menu .btn:has-text("Play now")')
+        self.wait("!document.getElementById('sheet').classList.contains('show')")
+        self.wait(f"document.getElementById('nowPlaying').textContent.includes({json.dumps(title)})")
+        assert title in (self.h.get("status")["now_playing"] or "")
         self.tab("np")
 
     def settings(self) -> None:
@@ -266,6 +319,20 @@ class Run:
     def stop(self) -> None:
         self.tap("#stopBtn")
         self.wait("!document.getElementById('npStart').hidden")
+        if self.phone:
+            field = self.page.locator("#npSearchInput")
+            field.scroll_into_view_if_needed()
+            field.fill("velvet")
+            self.wait("!document.getElementById('npSearchCard').hidden && "
+                      "document.querySelectorAll('#npSearchResults .rowmain').length > 0")
+            self.tap("#npSearchResults .rowmain")
+            self.wait("document.getElementById('sheet').classList.contains('show')")
+            labels = self.page.locator("#sheet .sheet-menu .btn").all_inner_texts()
+            assert labels == ["Start a mix from this song", "Play now"], labels
+            self.tap("#sheetCancel")
+            self.wait("!document.getElementById('sheet').classList.contains('show')")
+            self.tap("#npSearchClear")
+            self.wait("document.getElementById('npSearchCard').hidden")
 
     def library_states(self) -> None:
         for name in ("measuring", "unavailable", "eta"):
@@ -300,10 +367,13 @@ def main() -> int:
                 run.step("start", run.start)
                 run.step("progress banner", run.banner)
                 run.step("vibe chip", run.vibe_chip)
+                run.step("mix from current", run.mix_from_current)
                 run.step("calmer/hotter", run.energy)
                 run.step("block + undo", run.block_undo)
                 run.step("edit listener", run.edit_listener)
-                run.step("search row = play next", run.search_play_next)
+                run.step("now playing search + mix", run.np_search_mix)
+                run.step("search sheet", run.search_play_next)
+                run.step("queue row sheet", run.queue_row_menu)
                 run.step("settings", run.settings)
                 run.step("stop", run.stop)
                 report[size] = {"steps_ok": run.steps, "failures": run.failures,

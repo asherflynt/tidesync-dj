@@ -592,18 +592,19 @@ class DJEngine:
         return energy_curve(self.plan.arc, count, base=self.plan.base_energy, span=self.plan.span,
                             start=position, total=SET_LENGTH)
 
-    async def _refill(self, reason: str, count: int, *, replace: bool) -> dict[str, Any]:
+    async def _refill(self, reason: str, count: int, *, replace: bool, keep_current: bool = False) -> dict[str, Any]:
         """Pick ``count`` tracks and queue them. ``replace`` swaps out everything upcoming."""
         async with self._refill_lock:
             try:
-                return await self._refill_locked(reason, count, replace=replace)
+                return await self._refill_locked(reason, count, replace=replace, keep_current=keep_current)
             except (MAUnavailable, MAError) as err:
                 self._last_error = str(err)
                 return {"ok": False, "error": str(err)}
             finally:
                 self._activity = {"phase": "idle"}
 
-    async def _refill_locked(self, reason: str, count: int, *, replace: bool) -> dict[str, Any]:
+    async def _refill_locked(self, reason: str, count: int, *, replace: bool,
+                             keep_current: bool = False) -> dict[str, Any]:
         player = await self._ensure_player()
         if not player:
             return {"ok": False, "error": "No available player found in Music Assistant."}
@@ -648,7 +649,7 @@ class DJEngine:
         uris = [rows[int(t.id)]["uri"] for t in picks]
         self._activity = {"phase": "enqueuing", "target": len(uris), "enqueued": 0}
         playing = str(queue.get("state") or "").lower() == "playing"
-        option = "replace" if replace and not playing else ("replace_next" if replace else "add")
+        option = "replace_next" if replace and (playing or keep_current) else ("replace" if replace else "add")
         await self._ma.cmd("player_queues/play_media", queue_id=player, media=uris, option=option,
                            timeout=120)
         if not replace and not playing and reason != "auto":
@@ -827,6 +828,38 @@ class DJEngine:
         result = await self._start(f"radio from {label or 'track'}", first_uri=uri)
         return result
 
+    async def start_radio_from_current(self) -> dict[str, Any]:
+        """Start a mix from the currently playing song without interrupting it."""
+        if self._refill_lock.locked():
+            return {"ok": False, "busy": True, "error": "A session is already starting."}
+        try:
+            uri, label, _ = await self._current()
+        except (MAError, MAUnavailable) as err:
+            return {"ok": False, "error": str(err)}
+        if not uri:
+            return {"ok": False, "error": "Nothing is playing."}
+        seed = self._lib.id_for_uri(uri)
+        if seed is None:
+            return {
+                "ok": False,
+                "error": "This song isn't in the library mirror yet, so the DJ can't build a mix from it.",
+            }
+        was_stopped = self._dj_stopped
+        self._seed_ids = [seed]
+        self.vibe_prompt = ""
+        self._energy_bias = 0
+        self._dj_stopped = False
+        self.plan = await self._make_plan()
+        self._position = 0
+        result = await self._refill(
+            f"radio from {label or 'track'}", AHEAD_TARGET, replace=True, keep_current=True
+        )
+        if result.get("ok"):
+            result["track"] = label
+        elif was_stopped:
+            self._dj_stopped = True
+        return result
+
     async def _start(self, reason: str, first_uri: str | None = None) -> dict[str, Any]:
         self._reset_session()
         self._dj_stopped = False
@@ -987,30 +1020,52 @@ class DJEngine:
         ]
 
     async def enqueue_uri(self, uri: str, option: str = "next") -> bool:
-        player = await self._ensure_player()
-        if not player:
+        try:
+            player = await self._ensure_player()
+            if not player:
+                return False
+            await self._ma.cmd("player_queues/play_media", queue_id=player, media=uri, option=option)
+        except (MAError, MAUnavailable) as err:
+            _LOGGER.warning("Could not enqueue %s: %s", uri, err)
             return False
-        await self._ma.cmd("player_queues/play_media", queue_id=player, media=uri, option=option)
+        return True
+
+    async def play_queue_item(self, item_id: str) -> bool:
+        if not self.player_id:
+            return False
+        try:
+            await self._ma.cmd("player_queues/play_index", queue_id=self.player_id, index=item_id)
+        except (MAError, MAUnavailable) as err:
+            _LOGGER.warning("Could not play queue item %s: %s", item_id, err)
+            return False
         return True
 
     async def remove_queue_item(self, item_id: str) -> bool:
         if not self.player_id:
             return False
-        await self._ma.cmd("player_queues/delete_item", queue_id=self.player_id, item_id_or_index=item_id)
+        try:
+            await self._ma.cmd("player_queues/delete_item", queue_id=self.player_id, item_id_or_index=item_id)
+        except (MAError, MAUnavailable) as err:
+            _LOGGER.warning("Could not remove queue item %s: %s", item_id, err)
+            return False
         return True
 
     async def move_queue_item(self, item_id: str, to_index: int) -> bool:
         """Move an upcoming item to ``to_index`` (1 = next up) in the dashboard's list."""
         if not self.player_id:
             return False
-        upcoming = await self._upcoming(await self._queue())
-        ids = [it.get("queue_item_id") for it in upcoming]
-        if item_id not in ids:
+        try:
+            upcoming = await self._upcoming(await self._queue())
+            ids = [it.get("queue_item_id") for it in upcoming]
+            if item_id not in ids:
+                return False
+            shift = (to_index - 1) - ids.index(item_id)
+            if shift:
+                await self._ma.cmd("player_queues/move_item", queue_id=self.player_id,
+                                   queue_item_id=item_id, pos_shift=shift)
+        except (MAError, MAUnavailable) as err:
+            _LOGGER.warning("Could not move queue item %s: %s", item_id, err)
             return False
-        shift = (to_index - 1) - ids.index(item_id)
-        if shift:
-            await self._ma.cmd("player_queues/move_item", queue_id=self.player_id,
-                               queue_item_id=item_id, pos_shift=shift)
         return True
 
     # -- likes, blocks, people ----------------------------------------------
@@ -1223,6 +1278,7 @@ class DJEngine:
             "configured": True,
             "claude_enabled": self._planner.enabled,
             "now_playing": _label(item),
+            "current_uri": uri,
             "album_art": await self._art(item, await self._live_providers()) if item else None,
             "player_state": (queue.get("state") or player.get("playback_state") or None),
             "volume": player.get("volume_level"),

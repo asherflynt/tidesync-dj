@@ -182,6 +182,7 @@
   .header-status { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
   .pill.status { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }
   .pill.vibe { color: var(--primary); align-self: center; margin-top: 8px; }
+  #mixCurrentBtn { margin-top: 8px; }
 
   .art-wrap {
     width: 100%; max-width: min(380px, 32vh); margin: 0 auto 14px; aspect-ratio: 1 / 1;
@@ -264,10 +265,11 @@
   .np-main { order: 0; margin-bottom: 14px; }
   #djBanner { order: 1; }
   #readyCard { order: 2; }
-  #vibeCard { order: 3; }
-  #peopleCard { order: 4; }
-  #p-np.is-playing #readyCard { order: 5; }
-  #djStatusBtn { order: 6; }
+  #npSearchBox { order: 3; }
+  #vibeCard { order: 4; }
+  #peopleCard { order: 5; }
+  #p-np.is-playing #readyCard { order: 6; }
+  #djStatusBtn { order: 7; }
 
   /* ── "Getting your library ready" card ── */
   .ready-card { margin-top: 0; }
@@ -321,7 +323,7 @@
   }
   .drag-handle:active { cursor: grabbing; color: var(--text); }
   .rowactions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
-  /* A search result is one big "play next" button plus a "more" button. */
+  /* A track row's main tappable area (thumb + title/artist) opens its action sheet. */
   .rowmain {
     flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; gap: 10px;
     background: none; border: 0; padding: 0; color: inherit; font: inherit; text-align: left;
@@ -332,6 +334,8 @@
 
   .empty { color: var(--muted); font-size: 14px; padding: 8px 2px; }
   .search-bar { position: relative; margin-bottom: 10px; flex: 0 0 auto; }
+  .np-search-box .search-bar { margin-bottom: 0; }
+  .np-search-results { margin-top: 10px; }
   .search-bar input { width: 100%; padding-left: 38px; padding-right: 44px; }
   .search-clear {
     position: absolute; right: 0; top: 50%; transform: translateY(-50%); width: 44px; height: 44px;
@@ -524,6 +528,7 @@
     .panel#p-np .controls .ctrl { width: 44px; height: 44px; }
     .panel#p-np .controls .ctrl.primary { width: 52px; height: 52px; }
     .panel#p-np .volrow { margin-top: 4px; }
+    .panel#p-np #mixCurrentBtn { margin-top: 6px; }
     .panel#p-np .pill.vibe { margin-top: 6px; }
     .toast { bottom: 28px; }
   }
@@ -624,6 +629,7 @@
             <svg class="icon sm" aria-hidden="true"><use href="#i-volume"/></svg>
             <input type="range" id="volume" min="0" max="100" value="50" aria-label="Volume" />
           </div>
+          <button class="btn ghost" id="mixCurrentBtn" disabled><svg class="icon sm"><use href="#i-radio"/></svg> Mix from this song</button>
           <span class="pill vibe" id="vibePill">no vibe set</span>
         </div>
 
@@ -659,6 +665,22 @@
         </div>
         <p class="ready-eta" id="readyEta"></p>
         <p class="ready-note" id="readyNote"></p>
+      </div>
+
+      <div class="card phone-only np-search-box" id="npSearchBox">
+        <div class="search-bar">
+          <svg class="icon"><use href="#i-search"/></svg>
+          <input type="search" id="npSearchInput" placeholder="Find a song to play or mix from"
+                 aria-label="Find a song to play or mix from"
+                 autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+                 inputmode="search" enterkeyhint="search" />
+          <button class="search-clear" id="npSearchClear" aria-label="Clear search" hidden>
+            <svg class="icon sm"><use href="#i-close"/></svg>
+          </button>
+        </div>
+        <div class="np-search-results" id="npSearchCard" hidden>
+          <div class="tracklist" id="npSearchResults"></div>
+        </div>
       </div>
 
       <div class="card" id="vibeCard">
@@ -705,8 +727,8 @@
         <div class="panel-title">Up Next</div>
         <div class="search-bar">
           <svg class="icon"><use href="#i-search"/></svg>
-          <input type="search" id="searchInput" placeholder="Find a song to play next"
-                 aria-label="Find a song to play next"
+          <input type="search" id="searchInput" placeholder="Find a song to play or mix from"
+                 aria-label="Find a song to play or mix from"
                  autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
                  inputmode="search" enterkeyhint="search" />
           <button class="search-clear" id="searchClear" aria-label="Clear search" hidden>
@@ -986,9 +1008,15 @@
     btn.setAttribute("aria-label", btn.title);
   }
 
+  let latestStatus = null;
+  let djStopped = true;
+  let mixCurrentBusy = false;
+
   async function refreshStatus() {
     try {
       const s = await getJSON("/status");
+      latestStatus = s;
+      djStopped = !!s.dj_stopped;
       setConn(!!s.ma_connected);
 
       document.getElementById("maHost").textContent = s.ma_host || "the configured host";
@@ -1045,6 +1073,7 @@
       document.getElementById("sessionCount").textContent = s.session_track_count || 0;
       document.getElementById("likeBtn").disabled = !s.can_like;
       document.getElementById("blockBtn").disabled = !s.can_block;
+      if (!mixCurrentBusy) document.getElementById("mixCurrentBtn").disabled = !s.current_uri;
       setLiked(!!s.current_liked);
       if (typeof s.volume === "number" && !volDragging && document.activeElement !== volEl)
         volEl.value = s.volume;
@@ -1141,29 +1170,69 @@
       el.innerHTML = '<div class="empty">Nothing up next yet.</div>';
       return;
     }
-    el.innerHTML = queueItems.map(t => `
-      <div class="trackrow" data-item-id="${esc(t.item_id)}" data-qindex="${t.qindex}">
+    el.innerHTML = queueItems.map(t => {
+      const label = ((t.artist ? t.artist + " - " : "") + (t.name || "")).trim();
+      return `
+      <div class="trackrow" data-item-id="${esc(t.item_id)}" data-qindex="${t.qindex}"
+           data-uri="${esc(t.uri || "")}" data-label="${esc(label)}">
         <span class="drag-handle" title="Drag to reorder" aria-hidden="true"><svg class="icon sm"><use href="#i-drag"/></svg></span>
-        ${thumbHTML(t.image)}
-        ${trackText(t)}
+        <button class="rowmain" data-act="menu" aria-label="Options for ${esc(label || "song")}">
+          ${thumbHTML(t.image)}
+          ${trackText(t)}
+        </button>
         <div class="rowactions">
           <button class="rowbtn remove" data-act="remove" title="Remove" aria-label="Remove ${esc(t.name || "song")} from Up Next">
             <svg class="icon sm"><use href="#i-close"/></svg>
           </button>
         </div>
-      </div>`).join("");
+      </div>`;
+    }).join("");
   }
 
-  // Remove from queue (event delegation)
-  document.getElementById("queueList").addEventListener("click", async (e) => {
-    const btn = e.target.closest('[data-act="remove"]');
-    if (!btn) return;
-    const row = btn.closest(".trackrow");
-    const itemId = row.dataset.itemId;
-    row.style.opacity = ".4";
+  async function removeQueueItem(itemId, row) {
+    if (row) row.style.opacity = ".4";
     const r = await postJSON("/queue/remove", { item_id: itemId });
     if (!r.ok) toast(r.error || "Couldn't remove");
     refreshQueue();
+  }
+  async function playQueueItem(itemId, label) {
+    const r = await postJSON("/queue/play_now", { item_id: itemId });
+    if (r.ok) {
+      toast(`Playing ${label}`);
+      refreshStatus(); refreshQueue();
+    } else {
+      toast(r.error || "Couldn't play that song");
+    }
+  }
+  function openQueueItemMenu(itemId, uri, label, row) {
+    const actions = [
+      ["Play now", "", () => playQueueItem(itemId, label), false],
+      ["Start a mix from this song", "ghost", () => mixFromSong(uri, label), !uri],
+      ["Remove from Up Next", "danger", () => removeQueueItem(itemId, row), false],
+    ];
+    openSheet(label || "Song", '<div class="sheet-menu"></div>',
+              [{ id: "sheetCancel", label: "Cancel", kind: "ghost", run: closeSheet }]);
+    const menu = sheetEl.querySelector(".sheet-menu");
+    for (const [text, kind, run, disabled] of actions) {
+      const b = document.createElement("button");
+      b.className = "btn " + kind;
+      b.textContent = text;
+      b.disabled = !!disabled;
+      b.addEventListener("click", () => { closeSheet(); run(); });
+      menu.appendChild(b);
+    }
+  }
+
+  // Up Next row actions (tap row for options, × to remove)
+  document.getElementById("queueList").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-act]");
+    if (!btn) return;
+    const row = btn.closest(".trackrow");
+    if (btn.dataset.act === "remove") {
+      await removeQueueItem(row.dataset.itemId, row);
+    } else if (btn.dataset.act === "menu") {
+      openQueueItemMenu(row.dataset.itemId, row.dataset.uri, row.dataset.label, row);
+    }
   });
 
   // Pointer-based drag reorder (works on mouse + touch). Drags the row under
@@ -1243,58 +1312,18 @@
   })();
 
   // ── Search ──
-  let searchTimer = null;
-  const searchInput = document.getElementById("searchInput");
-  const searchCard = document.getElementById("searchCard");
-  const searchClear = document.getElementById("searchClear");
-  searchInput.addEventListener("input", () => {
-    clearTimeout(searchTimer);
-    const q = searchInput.value.trim();
-    searchClear.hidden = !searchInput.value;
-    if (!q) { searchCard.hidden = true; return; }
-    searchTimer = setTimeout(() => runSearch(q), 350);
-  });
-  searchClear.addEventListener("click", () => {
-    searchInput.value = "";
-    searchClear.hidden = true;
-    searchCard.hidden = true;
-    searchInput.focus();
-  });
-  searchInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      clearTimeout(searchTimer);
-      runSearch(searchInput.value.trim());
-      searchInput.blur();   // put the phone keyboard away so the results show
-    }
-  });
-  async function runSearch(q) {
-    if (!q) return;
-    const box = document.getElementById("searchResults");
-    searchCard.hidden = false;
-    box.innerHTML = '<div class="empty">Searching…</div>';
-    try {
-      const { tracks } = await getJSON("/search?q=" + encodeURIComponent(q));
-      renderSearch(tracks || []);
-    } catch (e) {
-      box.innerHTML = '<div class="empty">Search didn\'t work. Is Music Assistant connected?</div>';
-    }
-  }
-  function renderSearch(tracks) {
-    const box = document.getElementById("searchResults");
+  function renderSearch(box, tracks) {
     if (!tracks.length) {
       box.innerHTML = '<div class="empty">No matches. Try another search.</div>';
       return;
     }
-    box.innerHTML = '<div class="hint search-hint">Tap a song to play it next.</div>' + tracks.map(t => {
+    box.innerHTML = '<div class="hint search-hint">Tap a song for options.</div>' + tracks.map(t => {
       const label = ((t.artist ? t.artist + " - " : "") + (t.name || "")).trim();
       return `
-      <div class="trackrow" data-uri="${esc(t.uri)}" data-label="${esc(label)}">
-        <button class="rowmain" data-act="next" aria-label="Play next: ${esc(label)}">
+      <div class="trackrow" data-uri="${esc(t.uri)}" data-label="${esc(label)}" data-analysed="${t.analysed ? "1" : "0"}">
+        <button class="rowmain" data-act="menu" aria-label="Options for ${esc(label)}">
           ${thumbHTML(t.image)}
           ${trackText(t)}
-        </button>
-        <button class="rowbtn more" data-act="more" aria-label="More for ${esc(label)}">
-          <svg class="icon sm"><use href="#i-more"/></svg>
         </button>
       </div>`;
     }).join("");
@@ -1308,40 +1337,96 @@
       toast(r.error || "Couldn't add that song");
     }
   }
-  async function mixFromSong(uri, label) {
+  async function mixFromSong(uri, label, onSuccess) {
     toast("Starting a new mix…");
     beginDjRun();
     if (window.matchMedia("(max-width: 699px)").matches) showTab("np");
     const r = await postJSON("/start_radio_seed", { uri, label });
     toast(r.ok ? `New mix from ${label}` : (r.error || "Couldn't start a new mix"));
+    if (r.ok && onSuccess) onSuccess();
     refreshStatus(); refreshQueue(); refreshLog();
+    return r;
   }
-  function openSongMenu(uri, label) {
+  function openSongMenu(uri, label, { analysed = true, onMix = null } = {}) {
+    const note = analysed ? "" :
+      "<p>Music Assistant hasn't listened to this song yet, so the DJ can't build a mix from it. You can still play it.</p>";
     const actions = [
-      ["Play next", "", () => queueSong(uri, label, "next")],
-      ["Add to the end of Up Next", "ghost", () => queueSong(uri, label, "add")],
-      ["Start a new mix from this song", "ghost", () => mixFromSong(uri, label)],
+      ["Start a mix from this song", "", () => mixFromSong(uri, label, onMix), !analysed],
+      djStopped
+        ? ["Play now", "ghost", () => mixFromSong(uri, label, onMix), false]
+        : ["Play next", "ghost", () => queueSong(uri, label, "next"), false],
     ];
-    openSheet(label, '<div class="sheet-menu"></div>',
+    if (!djStopped) {
+      actions.push(["Add to the end of Up Next", "ghost", () => queueSong(uri, label, "add"), false]);
+    }
+    openSheet(label, note + '<div class="sheet-menu"></div>',
               [{ id: "sheetCancel", label: "Cancel", kind: "ghost", run: closeSheet }]);
     const menu = sheetEl.querySelector(".sheet-menu");
-    for (const [text, kind, run] of actions) {
+    for (const [text, kind, run, disabled] of actions) {
       const b = document.createElement("button");
       b.className = "btn " + kind;
       b.textContent = text;
+      b.disabled = !!disabled;
       b.addEventListener("click", () => { closeSheet(); run(); });
       menu.appendChild(b);
     }
   }
-  document.getElementById("searchResults").addEventListener("click", async (e) => {
-    const btn = e.target.closest("[data-act]");
-    if (!btn) return;
-    const row = btn.closest(".trackrow");
-    if (btn.dataset.act === "more") { openSongMenu(row.dataset.uri, row.dataset.label); return; }
-    btn.disabled = true;
-    try { await queueSong(row.dataset.uri, row.dataset.label, "next"); }
-    finally { btn.disabled = false; }
-  });
+  function bindSearch({ inputId, clearId, cardId, resultsId, clearOnMix = false }) {
+    const input = document.getElementById(inputId);
+    const clearBtn = document.getElementById(clearId);
+    const card = document.getElementById(cardId);
+    const results = document.getElementById(resultsId);
+    let timer = null;
+
+    function clearSearch(focus = false) {
+      clearTimeout(timer);
+      input.value = "";
+      clearBtn.hidden = true;
+      card.hidden = true;
+      results.innerHTML = "";
+      if (focus) input.focus();
+    }
+    async function run(q) {
+      if (!q) return;
+      card.hidden = false;
+      results.innerHTML = '<div class="empty">Searching…</div>';
+      try {
+        const { tracks } = await getJSON("/search?q=" + encodeURIComponent(q));
+        if (input.value.trim() !== q) return;
+        renderSearch(results, tracks || []);
+      } catch (e) {
+        if (input.value.trim() !== q) return;
+        results.innerHTML = '<div class="empty">Search didn\'t work. Is Music Assistant connected?</div>';
+      }
+    }
+
+    input.addEventListener("input", () => {
+      clearTimeout(timer);
+      const q = input.value.trim();
+      clearBtn.hidden = !input.value;
+      if (!q) { card.hidden = true; results.innerHTML = ""; return; }
+      timer = setTimeout(() => run(q), 350);
+    });
+    clearBtn.addEventListener("click", () => clearSearch(true));
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        clearTimeout(timer);
+        run(input.value.trim());
+        input.blur();   // put the phone keyboard away so the results show
+      }
+    });
+    results.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-act]");
+      if (!btn) return;
+      const row = btn.closest(".trackrow");
+      openSongMenu(row.dataset.uri, row.dataset.label, {
+        analysed: row.dataset.analysed !== "0",
+        onMix: clearOnMix ? () => clearSearch(false) : null,
+      });
+    });
+  }
+  bindSearch({ inputId: "searchInput", clearId: "searchClear", cardId: "searchCard", resultsId: "searchResults" });
+  bindSearch({ inputId: "npSearchInput", clearId: "npSearchClear", cardId: "npSearchCard", resultsId: "npSearchResults", clearOnMix: true });
 
   // The DJ's reasons for a pick, in plain words.
   const WHY = { start: "Started", auto: "Topped up", vibe: "New vibe", nudge: "Something different",
@@ -1416,6 +1501,24 @@
   volEl.addEventListener("change", async () => {
     volDragging = false;
     await postJSON("/volume", { level: parseInt(volEl.value, 10) });
+  });
+  const MIX_CURRENT_HTML = '<svg class="icon sm"><use href="#i-radio"/></svg> Mix from this song';
+  document.getElementById("mixCurrentBtn").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    mixCurrentBusy = true;
+    btn.disabled = true;
+    btn.textContent = "Starting mix…";
+    beginDjRun();
+    try {
+      const r = await postJSON("/start_radio_current");
+      const label = r.track || (latestStatus && latestStatus.now_playing) || "this song";
+      toast(r.ok ? `New mix from ${label}` : (r.error || "Couldn't start a new mix"));
+    } finally {
+      mixCurrentBusy = false;
+      btn.innerHTML = MIX_CURRENT_HTML;
+      btn.disabled = !(latestStatus && latestStatus.current_uri);
+      refreshStatus(); refreshQueue(); refreshLog();
+    }
   });
   document.getElementById("likeBtn").addEventListener("click", async (e) => {
     const btn = e.currentTarget;

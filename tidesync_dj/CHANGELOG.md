@@ -1,5 +1,36 @@
 # Changelog
 
+## 2.5.0
+
+Easier ways to find a song or start a mix from what is playing or up next.
+
+### Added
+
+- **"Mix from this song" on Now Playing.** A button right under the player
+  controls builds a new mix around the song currently playing without
+  interrupting it, replacing what comes next with songs that sound like it.
+- **Search on Now Playing (phones).** On phones, a search bar sits above the
+  vibe picker on Now Playing so you can find a song to play or start a mix from
+  without switching tabs. Tablets and laptops keep the search bar in the Up Next
+  column next to Now Playing.
+- **Tap any song in Up Next for options.** Tapping a queued song opens a menu to
+  play it now, start a mix from it, or remove it from Up Next. Dragging the
+  handle and the × button work as before.
+
+### Changed
+
+- **Tapping a search result opens options.** Instead of silently queueing the
+  song next, tapping any search result opens a menu with **Start a mix from this
+  song**, **Play next** (or **Play now** while stopped), and **Add to the end of
+  Up Next**. Songs Music Assistant hasn't listened to yet explain why a mix
+  can't start from them while still letting you play them.
+
+### Fixed
+
+- **Queue edits no longer fail with a server error when Music Assistant rejects
+  them.** Removing, moving, adding or jumping to a song that has already played
+  now shows a plain message instead of an unhandled error.
+
 ## 2.4.1
 
 ### Fixed

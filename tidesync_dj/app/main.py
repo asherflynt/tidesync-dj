@@ -131,6 +131,10 @@ class QueueRemoveBody(BaseModel):
     item_id: str
 
 
+class QueuePlayNowBody(BaseModel):
+    item_id: str
+
+
 class QueueMoveBody(BaseModel):
     item_id: str
     to_index: int
@@ -194,19 +198,38 @@ async def queue_play_next(request: Request, body: PlayNextBody):
     # Only the two options the UI offers; anything else falls back to "next".
     option = body.option if body.option in ("next", "add") else "next"
     ok = await _engine(request).enqueue_uri(body.uri, option)
-    return JSONResponse({"ok": ok}, status_code=200 if ok else 502)
+    payload = {"ok": True} if ok else {"ok": False, "error": "Music Assistant wouldn't add that song."}
+    return JSONResponse(payload, status_code=200 if ok else 502)
+
+
+@app.post("/queue/play_now")
+async def queue_play_now(request: Request, body: QueuePlayNowBody):
+    ok = await _engine(request).play_queue_item(body.item_id)
+    payload = {"ok": True} if ok else {
+        "ok": False,
+        "error": "Music Assistant wouldn't play that song. It may already have played.",
+    }
+    return JSONResponse(payload, status_code=200 if ok else 502)
 
 
 @app.post("/queue/remove")
 async def queue_remove(request: Request, body: QueueRemoveBody):
     ok = await _engine(request).remove_queue_item(body.item_id)
-    return JSONResponse({"ok": ok}, status_code=200 if ok else 502)
+    payload = {"ok": True} if ok else {
+        "ok": False,
+        "error": "Music Assistant wouldn't remove that song. It may already have played.",
+    }
+    return JSONResponse(payload, status_code=200 if ok else 502)
 
 
 @app.post("/queue/move")
 async def queue_move(request: Request, body: QueueMoveBody):
     ok = await _engine(request).move_queue_item(body.item_id, body.to_index)
-    return JSONResponse({"ok": ok}, status_code=200 if ok else 502)
+    payload = {"ok": True} if ok else {
+        "ok": False,
+        "error": "Music Assistant wouldn't move that song. It may already have played.",
+    }
+    return JSONResponse(payload, status_code=200 if ok else 502)
 
 
 @app.post("/tick")
@@ -253,6 +276,12 @@ async def start_radio(request: Request):
 @app.post("/start_radio_seed")
 async def start_radio_seed(request: Request, body: SeedRadioBody):
     result = await _engine(request).start_radio_from_seed(body.uri, body.label)
+    return JSONResponse(result, status_code=200 if result.get("ok") else 502)
+
+
+@app.post("/start_radio_current")
+async def start_radio_current(request: Request):
+    result = await _engine(request).start_radio_from_current()
     return JSONResponse(result, status_code=200 if result.get("ok") else 502)
 
 
